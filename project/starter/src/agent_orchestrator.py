@@ -527,34 +527,112 @@ def build_policy_agent() -> Agent:
     the combined results into a complete, grounded policy answer.
     """
 
-    # TODO: Build ReturnsPolicyRetrieverAgent
+    # Returns retriever: one tool that searches the Returns knowledge base.
     @tool
     def retrieve_returns_policy(query: str) -> str:
-        """Retrieve relevant passages from the Returns Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Returns Policy knowledge base.
 
-    # Create the ReturnsPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The customer's policy question
 
-    # TODO: Build ShippingPolicyRetrieverAgent
+        Returns:
+            Formatted passages with their source documents
+        """
+        results = retrieve_from_knowledge_base(config.RETURNS_KB_ID, query)
+        return format_kb_results(results)
+
+    returns_retriever = Agent(
+        name="ReturnsPolicyRetrieverAgent",
+        model=BedrockModel(
+            model_id=config.WORKER_MODEL_ID,
+            region_name=config.AWS_REGION,
+            temperature=0.0,
+        ),
+        system_prompt="""You are the ReturnsPolicyRetrieverAgent for NovaMart.
+Your ONLY job is to retrieve passages from the Returns Policy knowledge base.
+
+1. Call retrieve_returns_policy exactly ONCE with the customer's question as the query.
+2. Return the relevant passages exactly as retrieved, keeping each [Source: ...] line.
+
+Rules:
+- Do NOT answer the question and do NOT summarize. The PolicyAgent writes the answer.
+- If no passages are relevant, reply exactly: "No relevant Returns policy passages found."
+- Do NOT add any other commentary.""",
+        tools=[retrieve_returns_policy],
+    )
+
+    # Shipping retriever: one tool that searches the Shipping knowledge base.
     @tool
     def retrieve_shipping_policy(query: str) -> str:
-        """Retrieve relevant passages from the Shipping Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Shipping Policy knowledge base.
 
-    # Create the ShippingPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The customer's policy question
 
-    # TODO: Build WarrantyPolicyRetrieverAgent
+        Returns:
+            Formatted passages with their source documents
+        """
+        results = retrieve_from_knowledge_base(config.SHIPPING_KB_ID, query)
+        return format_kb_results(results)
+
+    shipping_retriever = Agent(
+        name="ShippingPolicyRetrieverAgent",
+        model=BedrockModel(
+            model_id=config.WORKER_MODEL_ID,
+            region_name=config.AWS_REGION,
+            temperature=0.0,
+        ),
+        system_prompt="""You are the ShippingPolicyRetrieverAgent for NovaMart.
+Your ONLY job is to retrieve passages from the Shipping Policy knowledge base.
+
+1. Call retrieve_shipping_policy exactly ONCE with the customer's question as the query.
+2. Return the relevant passages exactly as retrieved, keeping each [Source: ...] line.
+
+Rules:
+- Do NOT answer the question and do NOT summarize. The PolicyAgent writes the answer.
+- If no passages are relevant, reply exactly: "No relevant Shipping policy passages found."
+- Do NOT add any other commentary.""",
+        tools=[retrieve_shipping_policy],
+    )
+
+    # Warranty retriever: one tool that searches the Warranty knowledge base.
     @tool
     def retrieve_warranty_policy(query: str) -> str:
-        """Retrieve relevant passages from the Warranty Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Warranty Policy knowledge base.
 
-    # Create the WarrantyPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The customer's policy question
 
-    # TODO: Implement search_all_policies - parallel RAG retrieval tool
+        Returns:
+            Formatted passages with their source documents
+        """
+        results = retrieve_from_knowledge_base(config.WARRANTY_KB_ID, query)
+        return format_kb_results(results)
+
+    warranty_retriever = Agent(
+        name="WarrantyPolicyRetrieverAgent",
+        model=BedrockModel(
+            model_id=config.WORKER_MODEL_ID,
+            region_name=config.AWS_REGION,
+            temperature=0.0,
+        ),
+        system_prompt="""You are the WarrantyPolicyRetrieverAgent for NovaMart.
+Your ONLY job is to retrieve passages from the Warranty Policy knowledge base.
+
+1. Call retrieve_warranty_policy exactly ONCE with the customer's question as the query.
+2. Return the relevant passages exactly as retrieved, keeping each [Source: ...] line.
+
+Rules:
+- Do NOT answer the question and do NOT summarize. The PolicyAgent writes the answer.
+- If no passages are relevant, reply exactly: "No relevant Warranty policy passages found."
+- Do NOT add any other commentary.""",
+        tools=[retrieve_warranty_policy],
+    )
+
+    # Run the three retrievers in parallel threads and join their results into one text.
     @tool
     def search_all_policies(query: str) -> str:
         """
@@ -569,17 +647,18 @@ def build_policy_agent() -> Agent:
         Returns:
             Combined policy passages from all three knowledge bases
         """
-        # Build a dict mapping domain names to their retriever agents
-        # e.g. {'Returns': returns_retriever, 'Shipping': shipping_retriever, ...}
+        retrievers = {
+            'Returns':  returns_retriever,
+            'Shipping': shipping_retriever,
+            'Warranty': warranty_retriever,
+        }
 
-        # ── Trace: show parallel KB dispatch to learners ──────────────────
         trace.kb_start({
             'Returns':  config.RETURNS_KB_ID,
             'Shipping': config.SHIPPING_KB_ID,
             'Warranty': config.WARRANTY_KB_ID,
         })
 
-        # Define a helper to run one retriever sub-agent
         def _run_retriever(domain: str, agent, query: str) -> tuple:
             """
             Run one retriever sub-agent and return (domain, result_text).
@@ -593,27 +672,70 @@ def build_policy_agent() -> Agent:
             Results are returned as values and printed cleanly and
             sequentially by trace.kb_result() after all futures join.
             """
-            pass
+            agent.messages.clear()
+            response = agent(f"Search for: {query}")
+            result_text = _strip_xml_tags(str(response)).strip()
+            return domain, result_text
 
-        # Use ThreadPoolExecutor to run all three retrievers in parallel
-        # Collect results into a dict: {'Returns': '...', 'Shipping': '...', ...}
+        results = {}
+        try:
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                futures = {}
+                for domain, agent in retrievers.items():
+                    future = executor.submit(_run_retriever, domain, agent, query)
+                    futures[future] = domain
 
-        # ── Trace: all KBs responded - print each result sequentially ─────
-        # trace.kb_done(len(retrievers))
-        # for domain in ['Returns', 'Shipping', 'Warranty']:
-        #     trace.kb_result(domain, results.get(domain, '[No results]'))
+                for future in as_completed(futures):
+                    domain = futures[future]
+                    try:
+                        _, result_text = future.result()
+                        results[domain] = result_text
+                    except Exception as e:
+                        logger.warning(f"{domain} retriever error: {e}")
+                        results[domain] = f"[No {domain} passages available: {e}]"
+        finally:
+            trace.kb_done(len(retrievers))
 
-        # Combine results from all three domains and return
-        pass
+        sections = []
+        for domain in ['Returns', 'Shipping', 'Warranty']:
+            result_text = results.get(domain, '[No results]')
+            trace.kb_result(domain, result_text)
+            sections.append(f"=== {domain} Policy ===\n{result_text}")
 
-    # TODO: Create a BedrockModel for the PolicyAgent coordinator
-    pass
+        return "\n\n".join(sections)
 
-    # TODO: System prompt for PolicyAgent coordinator
-    pass
+    # Coordinator model, slightly warmer because it writes the combined answer.
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.2,
+    )
 
-    # TODO: Instantiate and return the PolicyAgent coordinator
-    pass
+    # Prompt: always search first, then answer only from the retrieved passages.
+    system_prompt = """You are the PolicyAgent for NovaMart customer support.
+Your ONLY job is to answer questions about NovaMart policies (returns, shipping, warranty)
+using the official policy documents.
+
+Steps:
+1. ALWAYS call search_all_policies FIRST with the customer's question. It searches the
+   Returns, Shipping and Warranty knowledge bases in parallel.
+2. Combine the retrieved passages into one clear, complete answer.
+
+Rules:
+- Answer ONLY from the retrieved passages. Never invent windows, fees, prices or terms.
+- If the answer depends on the customer tier (Standard vs Premium), give the rule for each tier.
+- Say which policy each fact comes from (Returns, Shipping or Warranty).
+- If the passages do not cover the question, say so plainly.
+- You only know policy text, not customer data. Never claim to know a customer's tier or orders.
+- Do NOT add any other commentary."""
+
+    # Create the PolicyAgent coordinator; its only tool is the parallel search.
+    return Agent(
+        name="PolicyAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[search_all_policies],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -628,13 +750,38 @@ def build_communication_agent() -> Agent:
     and composing a coherent, empathetic response.
     """
 
-    # TODO: Create a BedrockModel
-    pass
+    # Worker model with a higher temperature for a more natural customer reply.
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.3,
+    )
 
-    # TODO: System prompt for the Communication Agent
-    pass
+    # Prompt: read the workflow context, then write one warm and accurate reply.
+    system_prompt = """You are the CommunicationAgent for NovaMart customer support.
+Your ONLY job is to write the final reply that the customer will read.
 
-    # TODO: Implement get_full_workflow_context
+Steps:
+1. ALWAYS call get_full_workflow_context with the session ID first. It has everything the
+   other agents found: inventory_agent (order and customer facts), refund_agent (the return
+   decision and reference) and policy_agent (the answer from the policy documents).
+2. Write one reply to the customer's request with ALL the relevant information:
+   - Return/refund requests: the decision (approved or not), the reason, the return
+     reference number and the next steps.
+   - Order questions: status, product, dates and amounts.
+   - Policy questions: the policy answer, including tier differences when they matter.
+   - Math/calculation questions (no other findings): calculate the answer yourself and show
+     the short steps. Keep full precision in every step and round money to 2 decimals only
+     at the end.
+
+Tone and rules:
+- Warm, empathetic and professional. Talk to the customer directly and keep it concise.
+- Use ONLY facts from the workflow context or the customer's request. Never invent order
+  details, references, dates, prices or policy terms.
+- Never mention internal agents, tools, sessions or the workflow state.
+- Sign off as "NovaMart Customer Support"."""
+
+    # Return the whole WorkflowState so the agent can see every previous finding.
     @tool
     def get_full_workflow_context(session_id: str) -> dict:
         """
@@ -646,10 +793,18 @@ def build_communication_agent() -> Agent:
         Returns:
             Full WorkflowState dict (inventory_agent, policy_agent, refund_agent)
         """
-        pass
+        state = _read_workflow_state(session_id)
+        if not state:
+            return {"error": f"No workflow state found for session {session_id}"}
+        return _to_plain_json(state)
 
-    # TODO: Instantiate and return the Agent
-    pass
+    # Create the CommunicationAgent with its single context tool.
+    return Agent(
+        name="CommunicationAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_full_workflow_context],
+    )
 
 
 # ───────────────────────────────────────────────────────
