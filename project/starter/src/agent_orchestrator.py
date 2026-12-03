@@ -44,6 +44,7 @@ import sys
 import uuid
 import logging
 import threading
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
@@ -212,6 +213,14 @@ def _update_workflow_state(session_id: str, updates: dict,
 # ═══════════════════════════════════════════════════════
 
 
+def _to_plain_json(item):
+    """
+    Convert a DynamoDB item (which stores numbers as Decimal) into plain
+    JSON-friendly Python values so it can be returned from a tool.
+    """
+    return json.loads(json.dumps(item, default=str))
+
+
 # ───────────────────────────────────────────────────────
 #  2.A - INVENTORY AGENT
 # ───────────────────────────────────────────────────────
@@ -224,16 +233,36 @@ def build_inventory_agent() -> Agent:
     only retrieves data for the OrchestratorAgent to share with downstream agents.
     """
 
-    # TODO: Create a BedrockModel using the WORKER model
-    pass
+    # Worker model with a low temperature so the facts are reported consistently.
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1,
+    )
 
-    # TODO: System prompt for the Inventory Agent
-    pass
+    # Prompt: look up the facts with the tools and report them, never decide eligibility.
+    system_prompt = """You are the InventoryAgent for NovaMart customer support.
+Your ONLY job is to look up order and customer facts in the database and report them.
 
-    # TODO: Implement check_order_status
-    # NOTE: the Orders table has a COMPOSITE key (customer_id = partition key,
-    # order_id = sort key), so a get_item needs BOTH values. That is why this
-    # tool takes customer_id as well as order_id.
+Steps:
+1. If the request has an order ID, call check_order_status with the customer ID and order ID.
+2. Call get_customer_tier to get the customer's tier (Standard or Premium).
+3. If there is no order ID, or the customer asks about their orders, call list_customer_orders.
+
+Answer in this format:
+- Customer: <customer_id>, tier <Standard|Premium>
+- Order: <order_id> - <product_name>, status <status>, ordered <order_date> (<days_since_order> days ago), price <price> x <quantity>
+- If something was not found, say exactly what was not found.
+
+Rules:
+- Report facts only. Do NOT decide if a return or refund is eligible - another agent does that.
+- Never invent orders, dates, prices or tiers. Use only what the tools return.
+- Do NOT add any other commentary."""
+
+    orders_table = dynamodb.Table(config.ORDERS_TABLE)
+    customers_table = dynamodb.Table(config.CUSTOMERS_TABLE)
+
+    # Look up one order by its composite key (customer_id + order_id).
     @tool
     def check_order_status(customer_id: str, order_id: str) -> dict:
         """
@@ -248,9 +277,26 @@ def build_inventory_agent() -> Agent:
             Order record (order_id, status, product_name, order_date, price, ...)
             or a not-found message
         """
-        pass
+        try:
+            response = orders_table.get_item(
+                Key={'customer_id': customer_id, 'order_id': order_id}
+            )
+        except ClientError as e:
+            return {"error": f"Could not read order {order_id}: {e}"}
 
-    # TODO: Implement get_customer_tier
+        item = response.get('Item')
+        if not item:
+            return {"error": f"Order {order_id} not found for customer {customer_id}"}
+
+        order = _to_plain_json(item)
+        try:
+            order_date = datetime.strptime(order['order_date'], '%Y-%m-%d')
+            order['days_since_order'] = (datetime.now() - order_date).days
+        except (KeyError, ValueError):
+            logger.warning(f"Order {order_id} has no valid order_date")
+        return order
+
+    # Read the customer profile, which includes the tier (Standard or Premium).
     @tool
     def get_customer_tier(customer_id: str) -> dict:
         """
@@ -263,9 +309,17 @@ def build_inventory_agent() -> Agent:
         Returns:
             Customer profile including tier and account details
         """
-        pass
+        try:
+            response = customers_table.get_item(Key={'customer_id': customer_id})
+        except ClientError as e:
+            return {"error": f"Could not read customer {customer_id}: {e}"}
 
-    # TODO: Implement list_customer_orders
+        item = response.get('Item')
+        if not item:
+            return {"error": f"Customer {customer_id} not found"}
+        return _to_plain_json(item)
+
+    # Query every order that belongs to the customer (customer_id is the partition key).
     @tool
     def list_customer_orders(customer_id: str) -> dict:
         """
@@ -277,10 +331,42 @@ def build_inventory_agent() -> Agent:
         Returns:
             List of all orders with order_id, status, order_date, and amount
         """
-        pass
+        try:
+            response = orders_table.query(
+                KeyConditionExpression=Key('customer_id').eq(customer_id)
+            )
+        except ClientError as e:
+            return {"error": f"Could not list orders for {customer_id}: {e}"}
 
-    # TODO: Instantiate and return the Agent
-    pass
+        items = response.get('Items', [])
+        if not items:
+            return {"error": f"No orders found for customer {customer_id}"}
+
+        orders = []
+        for item in items:
+            order = _to_plain_json(item)
+            orders.append({
+                'order_id':     order.get('order_id'),
+                'product_name': order.get('product_name'),
+                'status':       order.get('status'),
+                'order_date':   order.get('order_date'),
+                'price':        order.get('price'),
+                'quantity':     order.get('quantity'),
+            })
+
+        return {
+            'customer_id': customer_id,
+            'order_count': len(orders),
+            'orders':      orders,
+        }
+
+    # Create the InventoryAgent with its three lookup tools.
+    return Agent(
+        name="InventoryAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[check_order_status, get_customer_tier, list_customer_orders],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -295,13 +381,41 @@ def build_refund_agent() -> Agent:
     WorkflowState and applies the correct policy window per customer tier.
     """
 
-    # TODO: Create a BedrockModel
-    pass
+    # Worker model with a low temperature so the decisions are consistent.
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1,
+    )
 
-    # TODO: System prompt for the Refund Agent
-    pass
+    # Prompt: read the inventory facts, apply the 30/60-day window, then decide.
+    system_prompt = """You are the RefundAgent for NovaMart customer support.
+Your ONLY job is to decide if a return/refund is eligible and, if it is, initiate it.
 
-    # TODO: Implement get_inventory_context
+Steps (follow them in order):
+1. ALWAYS call get_inventory_context with the session ID first. It has the facts the
+   InventoryAgent found: customer tier, order status, order date and days since the order.
+2. Pick the return window for the customer's tier:
+   - Standard customers: 30 days from the order date
+   - Premium customers: 60 days from the order date
+3. The order is ELIGIBLE only if its status is "delivered" AND days since order <= the window.
+4. If ELIGIBLE, call initiate_refund with the customer ID, order ID and the customer's reason.
+   If NOT eligible, do NOT call initiate_refund - just report the decision.
+
+Answer in this format:
+- Decision: APPROVED or DENIED
+- Order: <order_id>, tier <tier>, <days_since_order> days since order, window <30|60> days
+- Reason: <one sentence>
+- Return reference: <reference from initiate_refund, or "none">
+
+Rules:
+- Decide ONLY from the inventory context. Never guess missing facts. If the context is
+  missing or the order was not found, answer DENIED and say which fact is missing.
+- Do NOT add any other commentary."""
+
+    orders_table = dynamodb.Table(config.ORDERS_TABLE)
+
+    # Give the agent the facts the InventoryAgent saved in WorkflowState.
     @tool
     def get_inventory_context(session_id: str) -> dict:
         """
@@ -313,9 +427,21 @@ def build_refund_agent() -> Agent:
         Returns:
             The inventory_agent field from WorkflowState, or empty dict if not yet set
         """
-        pass
+        state = _read_workflow_state(session_id)
+        if not state:
+            return {}
 
-    # TODO: Implement initiate_refund
+        inventory_facts = state.get('inventory_agent')
+        if not inventory_facts:
+            return {}
+
+        return {
+            'session_id':      session_id,
+            'customer_id':     state.get('customer_id'),
+            'inventory_agent': inventory_facts,
+        }
+
+    # Mark a delivered order as return_initiated and give it an RMA reference.
     @tool
     def initiate_refund(customer_id: str, order_id: str, reason: str) -> dict:
         """
@@ -329,10 +455,63 @@ def build_refund_agent() -> Agent:
         Returns:
             Confirmation dict with return_reference number and instructions
         """
-        pass
+        order_key = {'customer_id': customer_id, 'order_id': order_id}
 
-    # TODO: Instantiate and return the Agent
-    pass
+        try:
+            response = orders_table.get_item(Key=order_key)
+            order = response.get('Item')
+            if not order:
+                return {"error": f"Order {order_id} not found for customer {customer_id}"}
+
+            status = order.get('status')
+            if status == 'return_initiated':
+                return {
+                    'order_id':         order_id,
+                    'status':           'return_initiated',
+                    'return_reference': order.get('return_reference'),
+                    'note':             'A return was already initiated for this order.',
+                }
+            if status != 'delivered':
+                return {"error": f"Order {order_id} has status '{status}' and cannot be returned"}
+
+            return_reference = f"RMA-{uuid.uuid4().hex[:8].upper()}"
+            orders_table.update_item(
+                Key=order_key,
+                UpdateExpression=(
+                    "SET #status = :new_status, return_reference = :reference, "
+                    "return_reason = :reason, return_initiated_at = :initiated_at"
+                ),
+                ConditionExpression="#status = :delivered",
+                ExpressionAttributeNames={'#status': 'status'},
+                ExpressionAttributeValues={
+                    ':new_status':   'return_initiated',
+                    ':reference':    return_reference,
+                    ':reason':       reason,
+                    ':initiated_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    ':delivered':    'delivered',
+                },
+            )
+        except ClientError as e:
+            return {"error": f"Could not initiate return for {order_id}: {e}"}
+
+        return {
+            'order_id':         order_id,
+            'status':           'return_initiated',
+            'return_reference': return_reference,
+            'instructions': (
+                "Print the prepaid return shipping label, pack the item securely "
+                "and drop it off at any authorized carrier location. Refunds are "
+                "processed within 5-7 business days of receiving the return."
+            ),
+        }
+
+    # Create the RefundAgent with its two tools.
+    return Agent(
+        name="RefundAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_inventory_context, initiate_refund],
+    )
 
 
 # ───────────────────────────────────────────────────────
