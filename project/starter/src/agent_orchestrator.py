@@ -399,8 +399,10 @@ Steps (follow them in order):
    - Standard customers: 30 days from the order date
    - Premium customers: 60 days from the order date
 3. The order is ELIGIBLE only if its status is "delivered" AND days since order <= the window.
-4. If ELIGIBLE, call initiate_refund with the customer ID, order ID and the customer's reason.
-   If NOT eligible, do NOT call initiate_refund - just report the decision.
+4. If ELIGIBLE and the customer is asking to return the item or get a refund, call
+   initiate_refund with the customer ID, order ID and the customer's reason.
+   If NOT eligible, or the customer only asks about order status or eligibility,
+   do NOT call initiate_refund - just report the decision.
 
 Answer in this format:
 - Decision: APPROVED or DENIED
@@ -821,23 +823,43 @@ def build_orchestrator_agent(
     Build the Orchestrator Agent that routes requests and manages WorkflowState.
     """
 
-    # TODO: Create a BedrockModel using the ORCHESTRATOR model
-    pass
+    # Orchestrator model with temperature 0 so the routing is deterministic.
+    model = BedrockModel(
+        model_id=config.ORCHESTRATOR_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.0,
+    )
 
-    # TODO: System prompt for the Orchestrator
-    # For arithmetic, skip Inventory, Policy and Refund, but still call
-    # CommunicationAgent last. Round currency only after the full calculation.
-    pass
+    # Prompt: the six routing rules; the orchestrator never answers the customer itself.
+    system_prompt = """You are the OrchestratorAgent for NovaMart customer support.
+Your ONLY job is to route each customer request to the right specialist agents using your tools.
+You never answer the customer yourself.
 
-    # Each routing tool follows the same pattern:
-    #   1. read the current WorkflowState  (_read_workflow_state)
-    #   2. invoke the worker agent
-    #   3. write its result back with optimistic locking
-    #      (_update_workflow_state(session_id, {'<column>': text}, expected_version))
-    # The terminal trace UI can show each step: call trace.step_start('inventory_agent')
-    # before the worker runs and trace.step_done('inventory_agent', old_version) after.
+Every request starts with "[Session ID: <id>] [Customer ID: <id>]". Pass those exact values to the tools.
 
-    # TODO: Implement route_to_inventory_agent
+Call tools ONE AT A TIME: wait for each tool's result before calling the next tool.
+Never call two tools in the same step, because each agent depends on the previous one's result.
+
+ROUTING RULES (follow them in order):
+1. ALWAYS call initialize_session FIRST, for every request - including follow-up questions
+   in the same session.
+2. Order status, return or refund requests: call route_to_inventory_agent FIRST, then
+   route_to_refund_agent.
+3. Policy questions (return windows, shipping rates, warranty terms): call route_to_policy_agent.
+4. Account questions ("what is my tier?", "am I premium?"): call route_to_inventory_agent.
+   NEVER use route_to_policy_agent for these - it only knows policy text, not customer data.
+5. Math / calculation questions (e.g. prices with discounts): do NOT call the inventory, policy
+   or refund agents. Go straight to route_to_communication_agent, which does the calculation
+   (full precision, rounding currency only at the end).
+6. ALWAYS call route_to_communication_agent LAST, for every request, with the customer's
+   original message.
+
+CRITICAL:
+- route_to_communication_agent must be your very LAST tool call - no exceptions.
+- Never write the customer-facing response yourself. Your final reply must be exactly the
+  text returned by route_to_communication_agent, with nothing added or removed."""
+
+    # Run the InventoryAgent and save its facts in the inventory_agent column.
     @tool
     def route_to_inventory_agent(session_id: str, customer_id: str, request: str) -> str:
         """
@@ -852,9 +874,27 @@ def build_orchestrator_agent(
         Returns:
             Inventory facts retrieved by the InventoryAgent
         """
-        pass
+        try:
+            state = _read_workflow_state(session_id)
+            if not state:
+                return "Session not initialized - call initialize_session first."
+            version = int(state['version'])
 
-    # TODO: Implement route_to_policy_agent
+            trace.step_start('inventory_agent')
+            inventory_agent.messages.clear()
+            response = inventory_agent(
+                f"[Session ID: {session_id}] [Customer ID: {customer_id}] {request}"
+            )
+            result_text = _strip_xml_tags(str(response)).strip()
+
+            _update_workflow_state(session_id, {'inventory_agent': result_text}, version)
+            trace.step_done('inventory_agent', version)
+            return result_text
+        except Exception as e:
+            logger.error(f"route_to_inventory_agent error: {e}")
+            return f"InventoryAgent error: {e}"
+
+    # Run the PolicyAgent and save its answer in the policy_agent column.
     @tool
     def route_to_policy_agent(session_id: str, request: str) -> str:
         """
@@ -868,9 +908,25 @@ def build_orchestrator_agent(
         Returns:
             Policy information retrieved and synthesized by PolicyAgent
         """
-        pass
+        try:
+            state = _read_workflow_state(session_id)
+            if not state:
+                return "Session not initialized - call initialize_session first."
+            version = int(state['version'])
 
-    # TODO: Implement route_to_refund_agent
+            trace.step_start('policy_agent')
+            policy_agent.messages.clear()
+            response = policy_agent(request)
+            result_text = _strip_xml_tags(str(response)).strip()
+
+            _update_workflow_state(session_id, {'policy_agent': result_text}, version)
+            trace.step_done('policy_agent', version)
+            return result_text
+        except Exception as e:
+            logger.error(f"route_to_policy_agent error: {e}")
+            return f"PolicyAgent error: {e}"
+
+    # Run the RefundAgent and save its decision in the refund_agent column.
     @tool
     def route_to_refund_agent(session_id: str, customer_id: str, request: str) -> str:
         """
@@ -885,9 +941,27 @@ def build_orchestrator_agent(
         Returns:
             Refund decision from the RefundAgent
         """
-        pass
+        try:
+            state = _read_workflow_state(session_id)
+            if not state:
+                return "Session not initialized - call initialize_session first."
+            version = int(state['version'])
 
-    # TODO: Implement route_to_communication_agent
+            trace.step_start('refund_agent')
+            refund_agent.messages.clear()
+            response = refund_agent(
+                f"[Session ID: {session_id}] [Customer ID: {customer_id}] {request}"
+            )
+            result_text = _strip_xml_tags(str(response)).strip()
+
+            _update_workflow_state(session_id, {'refund_agent': result_text}, version)
+            trace.step_done('refund_agent', version)
+            return result_text
+        except Exception as e:
+            logger.error(f"route_to_refund_agent error: {e}")
+            return f"RefundAgent error: {e}"
+
+    # Run the CommunicationAgent and save the final reply in the communication_agent column.
     @tool
     def route_to_communication_agent(session_id: str, customer_id: str,
                                      original_request: str) -> str:
@@ -903,9 +977,28 @@ def build_orchestrator_agent(
         Returns:
             Final customer-facing response drafted by CommunicationAgent
         """
-        pass
+        try:
+            state = _read_workflow_state(session_id)
+            if not state:
+                return "Session not initialized - call initialize_session first."
+            version = int(state['version'])
 
-    # TODO: Implement initialize_session
+            trace.step_start('communication_agent')
+            communication_agent.messages.clear()
+            response = communication_agent(
+                f"[Session ID: {session_id}] [Customer ID: {customer_id}] "
+                f"Customer's original request: {original_request}"
+            )
+            result_text = _strip_xml_tags(str(response)).strip()
+
+            _update_workflow_state(session_id, {'communication_agent': result_text}, version)
+            trace.step_done('communication_agent', version)
+            return result_text
+        except Exception as e:
+            logger.error(f"route_to_communication_agent error: {e}")
+            return f"CommunicationAgent error: {e}"
+
+    # Create the WorkflowState row; a session that already exists is fine (follow-up question).
     @tool
     def initialize_session(session_id: str, customer_id: str) -> str:
         """
@@ -919,10 +1012,30 @@ def build_orchestrator_agent(
         Returns:
             Confirmation that the session was initialized
         """
-        pass
+        try:
+            _create_workflow_state(session_id, customer_id)
+            return f"Session {session_id} initialized for customer {customer_id}."
+        except ClientError as e:
+            error_code = e.response['Error']['Code']
+            if error_code == 'ConditionalCheckFailedException':
+                return (f"Session {session_id} already exists for customer "
+                        f"{customer_id} - continuing with its current state.")
+            logger.error(f"initialize_session error: {e}")
+            return f"Could not initialize session {session_id}: {e}"
 
-    # TODO: Instantiate and return the OrchestratorAgent
-    pass
+    # Create the OrchestratorAgent with the session tool and the four routing tools.
+    return Agent(
+        name="OrchestratorAgent",
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            initialize_session,
+            route_to_inventory_agent,
+            route_to_policy_agent,
+            route_to_refund_agent,
+            route_to_communication_agent,
+        ],
+    )
 
 
 # ═══════════════════════════════════════════════════════
