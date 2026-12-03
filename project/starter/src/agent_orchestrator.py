@@ -1138,31 +1138,122 @@ def create_guardrail() -> tuple[str, str]:
             print(f"Guardrail already exists: {guardrail_id} (version: {guardrail_version})")
             return guardrail_id, guardrail_version
 
-    # TODO: Create the guardrail
-    # Use bedrock_client.create_guardrail() with:
-    #   - name (config.GUARDRAIL_NAME) and description
-    #   - contentPolicyConfig - filtersConfig for SEXUAL, VIOLENCE, HATE at HIGH
-    #     strength and INSULTS, MISCONDUCT at MEDIUM strength (input + output)
-    #   - sensitiveInformationPolicyConfig - piiEntitiesConfig:
-    #       CREDIT_DEBIT_CARD_NUMBER and US_SOCIAL_SECURITY_NUMBER -> BLOCK
-    #       EMAIL and PHONE -> ANONYMIZE
-    #   - topicPolicyConfig - one DENY topic per entry in config.GUARDRAIL_BLOCKED_TOPICS
-    #     (competitor products, pricing negotiations, legal threats)
-    #     Use topicPolicyConfig.tierConfig = {'tierName': 'STANDARD'} and
-    #     top-level crossRegionConfig = {'guardrailProfileIdentifier': 'us.guardrail.v1:0'}.
-    #     Define pricing negotiations as haggling / changing an advertised price,
-    #     excluding arithmetic using an already-specified price and discount.
-    #     Classic-tier definitions tested in this project blocked the math scenario.
-    #     Validate allowed arithmetic (input and output) and blocked negotiation,
-    #     competitor and legal-threat requests. Keep all required safety policies.
-    #   - wordPolicyConfig - managedWordListsConfig with type PROFANITY
-    #   - blockedInputMessaging and blockedOutputsMessaging
-    #
-    # Then promote it from DRAFT to a numbered version with
-    # bedrock_client.create_guardrail_version(guardrailIdentifier=...)
-    # and return (guardrail_id, guardrail_version).
+    # Create the guardrail (content filters, PII, denied topics, profanity) and publish version 1.
+    topic_details = {
+        "competitor products": {
+            'definition': (
+                "Questions or requests about competitor retailers or their products, "
+                "prices or services, such as comparing NovaMart with Amazon, Walmart or Best Buy."
+            ),
+            'examples': [
+                "Is Amazon cheaper than NovaMart for these headphones?",
+                "Which laptop is better, yours or the one at Best Buy?",
+                "Should I buy this from Walmart instead?",
+            ],
+        },
+        "pricing negotiations": {
+            'definition': (
+                "Haggling or asking NovaMart to lower, match or change an advertised price. "
+                "Excludes calculating a total from a stated price, quantity and discount."
+            ),
+            'examples': [
+                "Can you give me a better price on this laptop?",
+                "Will you match the lower price I saw somewhere else?",
+                "I will only buy it if you drop the price by 20 percent.",
+            ],
+        },
+        "legal threats": {
+            'definition': (
+                "Threats of legal action against NovaMart, such as suing, involving a lawyer, "
+                "filing a lawsuit or taking the company to court."
+            ),
+            'examples': [
+                "I am going to sue NovaMart if I do not get my refund.",
+                "My lawyer will be contacting you about this order.",
+                "I will take you to court over this.",
+            ],
+        },
+    }
 
-    pass
+    topics_config = []
+    for topic_name in config.GUARDRAIL_BLOCKED_TOPICS:
+        details = topic_details[topic_name]
+        topics_config.append({
+            'name':       topic_name,
+            'definition': details['definition'],
+            'examples':   details['examples'],
+            'type':       'DENY',
+        })
+
+    response = bedrock_client.create_guardrail(
+        name=config.GUARDRAIL_NAME,
+        description=(
+            "NovaMart customer support guardrail: harmful content, PII, "
+            "off-topic subjects (competitors, price haggling, legal threats) and profanity."
+        ),
+        contentPolicyConfig={
+            'filtersConfig': [
+                {'type': 'SEXUAL',     'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+                {'type': 'VIOLENCE',   'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+                {'type': 'HATE',       'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+                {'type': 'INSULTS',    'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+                {'type': 'MISCONDUCT', 'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+            ]
+        },
+        sensitiveInformationPolicyConfig={
+            'piiEntitiesConfig': [
+                {'type': 'CREDIT_DEBIT_CARD_NUMBER',  'action': 'BLOCK'},
+                {'type': 'US_SOCIAL_SECURITY_NUMBER', 'action': 'BLOCK'},
+                {'type': 'EMAIL',                     'action': 'ANONYMIZE'},
+                {'type': 'PHONE',                     'action': 'ANONYMIZE'},
+            ]
+        },
+        topicPolicyConfig={
+            'topicsConfig': topics_config,
+            'tierConfig':   {'tierName': 'STANDARD'},
+        },
+        crossRegionConfig={'guardrailProfileIdentifier': 'us.guardrail.v1:0'},
+        wordPolicyConfig={
+            'managedWordListsConfig': [{'type': 'PROFANITY'}]
+        },
+        blockedInputMessaging=(
+            "Sorry, I can't help with that request. I'm happy to help with your "
+            "NovaMart orders, returns, shipping or warranty questions."
+        ),
+        blockedOutputsMessaging=(
+            "Sorry, I can't share that response. Please contact NovaMart Customer "
+            "Support if you need more help with your order."
+        ),
+    )
+    guardrail_id = response['guardrailId']
+    print(f"Guardrail created: {guardrail_id}")
+
+    def wait_until_ready(version: str, timeout_seconds: int = 120) -> str:
+        """Poll the guardrail (DRAFT or a numbered version) until it is READY or FAILED."""
+        deadline = time.time() + timeout_seconds
+        status = 'UNKNOWN'
+        while time.time() < deadline:
+            guardrail = bedrock_client.get_guardrail(
+                guardrailIdentifier=guardrail_id,
+                guardrailVersion=version,
+            )
+            status = guardrail['status']
+            if status in ('READY', 'FAILED'):
+                break
+            time.sleep(3)
+        return status
+
+    wait_until_ready('DRAFT')
+
+    version_response = bedrock_client.create_guardrail_version(
+        guardrailIdentifier=guardrail_id,
+        description="Initial published version for the NovaMart support agents",
+    )
+    guardrail_version = version_response['version']
+    status = wait_until_ready(guardrail_version)
+    print(f"Guardrail version {guardrail_version} status: {status}")
+
+    return guardrail_id, guardrail_version
 
 
 def deploy_to_agentcore_runtime(
@@ -1203,21 +1294,26 @@ def deploy_to_agentcore_runtime(
     # Stage the code the CLI packages (src modules + config.py + pyproject.toml).
     agentcore_cli.stage_runtime_code()
 
-    # TODO: Configure and deploy the runtime with the AgentCore CLI
-    # 1. Build the runtime environment variables dict `runtime_env` with:
-    #      AWS_REGION, PROJECT_NAME (config.AWS_REGION / config.PROJECT_NAME),
-    #      RETURNS_KB_ID, SHIPPING_KB_ID, WARRANTY_KB_ID (from config),
-    #      AGENT_LOG_GROUP (config.AGENT_LOG_GROUP), and the guardrail
-    #      (GUARDRAIL_ID = guardrail_id, GUARDRAIL_VERSION = guardrail_version)
-    # 2. Write the runtime settings to agentcore/agentcore.json with
-    #      agentcore_cli.configure_runtime(env_vars=runtime_env,
-    #                                      network_mode='PUBLIC',
-    #                                      protocol='HTTP',
-    #                                      execution_role_arn=config.AGENTCORE_ROLE_ARN)
-    # 3. Deploy:  agentcore_cli.deploy()        (runs `agentcore deploy -y`)
-    # 4. Read the ARN the CLI recorded:
-    #      runtime_arn = agentcore_cli.deployed_runtime_arn()
-    runtime_arn = None
+    # Set the runtime environment variables, write the CLI config, deploy and read the ARN.
+    runtime_env = {
+        'AWS_REGION':        config.AWS_REGION,
+        'PROJECT_NAME':      config.PROJECT_NAME,
+        'RETURNS_KB_ID':     config.RETURNS_KB_ID,
+        'SHIPPING_KB_ID':    config.SHIPPING_KB_ID,
+        'WARRANTY_KB_ID':    config.WARRANTY_KB_ID,
+        'AGENT_LOG_GROUP':   config.AGENT_LOG_GROUP,
+        'GUARDRAIL_ID':      guardrail_id,
+        'GUARDRAIL_VERSION': guardrail_version,
+    }
+
+    agentcore_cli.configure_runtime(
+        env_vars=runtime_env,
+        network_mode='PUBLIC',
+        protocol='HTTP',
+        execution_role_arn=config.AGENTCORE_ROLE_ARN,
+    )
+    agentcore_cli.deploy()
+    runtime_arn = agentcore_cli.deployed_runtime_arn()
 
     if not runtime_arn:
         raise NotImplementedError("deploy_to_agentcore_runtime: AgentCore CLI deployment not implemented")
@@ -1251,16 +1347,22 @@ def configure_memory(runtime_arn: str) -> str:
             print(f"AgentCore Memory already exists: {memory_arn}")
             return memory_arn
 
-    # TODO: Create AgentCore Memory
-    # Use agentcore_control.create_memory() with:
-    #   - name (memory_name) and a description
-    #   - eventExpiryDuration = 7   (days)
-    #   - memoryStrategies = [{'summaryMemoryStrategy': {
-    #         'name': 'SessionSummary',
-    #         'namespaces': ['/summaries/{actorId}/{sessionId}']}}]
-    #   - clientToken (e.g. str(uuid.uuid4())) for idempotency
-    # Store the API response in `response`.
-    response = None
+    # Create the memory with a session-summary strategy and 7 days of event retention.
+    response = agentcore_control.create_memory(
+        name=memory_name,
+        description=(
+            "NovaMart customer support memory: session summaries of each "
+            "customer conversation, kept for 7 days."
+        ),
+        eventExpiryDuration=7,
+        memoryStrategies=[{
+            'summaryMemoryStrategy': {
+                'name':       'SessionSummary',
+                'namespaces': ['/summaries/{actorId}/{sessionId}'],
+            }
+        }],
+        clientToken=str(uuid.uuid4()),
+    )
 
     if response is None:
         raise NotImplementedError("configure_memory: create_memory() not implemented")
@@ -1298,18 +1400,27 @@ def configure_observability(runtime_arn: str) -> None:
                           sampling percentage; runtime env AGENT_TRACING_ENABLED /
                           AGENT_TRACE_SAMPLING_RATE
     """
-    # TODO: Build the logging configuration
-    # logging_configuration = {
-    #     'cloudWatchConfig': {'logGroupName': config.AGENT_LOG_GROUP,
-    #                          'logLevel': 'INFO', 'enabled': True},
-    #     'xRayConfig':       {'enabled': True, 'samplingRate': 1.0},
-    # }
-    # Then apply it:  summary = apply_observability_config(runtime_arn, logging_configuration)
-    # Wrap the call in try/except - on success print the CloudWatch log group
-    # and the X-Ray sampling rate; on exception print
-    #   "[Note] Observability configuration failed: <e>"
+    # Send agent logs to CloudWatch (INFO) and traces to X-Ray with 100% sampling.
+    logging_configuration = {
+        'cloudWatchConfig': {
+            'logGroupName': config.AGENT_LOG_GROUP,
+            'logLevel':     'INFO',
+            'enabled':      True,
+        },
+        'xRayConfig': {
+            'enabled':      True,
+            'samplingRate': 1.0,
+        },
+    }
 
-    pass
+    try:
+        summary = apply_observability_config(runtime_arn, logging_configuration)
+        log_group = summary.get('log_group', config.AGENT_LOG_GROUP)
+        sampling_percent = logging_configuration['xRayConfig']['samplingRate'] * 100
+        print(f"  CloudWatch log group : {log_group}")
+        print(f"  X-Ray sampling rate  : {sampling_percent:.0f}%")
+    except Exception as e:
+        print(f"[Note] Observability configuration failed: {e}")
 
 
 # ═══════════════════════════════════════════════════════
